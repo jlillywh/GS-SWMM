@@ -1,0 +1,216 @@
+diff --git a/src/solver/include/swmm5.h b/src/solver/include/swmm5.h
+index e150a74..9838c06 100644
+--- a/src/solver/include/swmm5.h
++++ b/src/solver/include/swmm5.h
+@@ -150,6 +150,15 @@ void   DLLEXPORT swmm_writeLine(const char *line);
+ void   DLLEXPORT swmm_decodeDate(double date, int *year, int *month, int *day,
+                  int *hour, int *minute, int *second, int *dayOfWeek);
+ 
++// GS-SWMM LID API extension (see lid.c). LID units are numbered in input
++// order; volumes are in ft3 or m3 and flows in the project's flow units.
++int    DLLEXPORT swmm_getLidUCount(int subcatchIndex);
++void   DLLEXPORT swmm_getLidUName(int subcatchIndex, int lidIndex, char* name, int size);
++double DLLEXPORT swmm_getLidUStorageVolume(int subcatchIndex, int lidIndex);
++double DLLEXPORT swmm_getLidUSurfaceInflow(int subcatchIndex, int lidIndex);
++double DLLEXPORT swmm_getLidUSurfaceOutflow(int subcatchIndex, int lidIndex);
++double DLLEXPORT swmm_getLidUDrainFlow(int subcatchIndex, int lidIndex);
++
+ #ifdef __cplusplus 
+ }   // matches the linkage specification from above */ 
+ #endif
+diff --git a/src/solver/lid.c b/src/solver/lid.c
+index ddab7b6..57d3758 100644
+--- a/src/solver/lid.c
++++ b/src/solver/lid.c
+@@ -1278,6 +1278,8 @@ void lid_initState()
+             //... initialize drain flows
+             lidUnit->oldDrainFlow = 0.0;
+             lidUnit->newDrainFlow = 0.0;
++            lidUnit->surfaceInflow = 0.0;
++            lidUnit->surfaceOutflow = 0.0;
+ 
+             //... set previous flux rates to 0
+             for (i = 0; i < MAX_LAYERS; i++)
+@@ -1839,6 +1841,10 @@ void evalLidUnit(int j, TLidUnit* lidUnit, double lidArea, double lidInflow,
+     //... convert drain flow to CFS
+     lidDrain *= lidArea;
+ 
++    //... GS-SWMM: save surface inflow and runoff of the unit (cfs)
++    lidUnit->surfaceInflow = lidInflow * lidArea;
++    lidUnit->surfaceOutflow = lidRunoff;
++
+     //... revise flows if LID outflow returned to pervious area
+     if ( lidUnit->toPerv && Subcatch[j].area > Subcatch[j].lidArea )
+     {
+@@ -2027,3 +2033,158 @@ void initLidRptFile(char* title, char* lidID, char* subcatchID, TLidUnit* lidUni
+     lidUnit->rptFile->wasDry = 1;
+     sstrncpy(lidUnit->rptFile->results, "", 0);
+ }
++
++//=============================================================================
++//  GS-SWMM LID API extension
++//  Six functions that report the state of each LID unit placed in a
++//  subcatchment, for the GoldSim-SWMM bridge (GSswmm.dll).
++//
++//  - LID units are numbered 0, 1, 2 ... in the order they are listed for the
++//    subcatchment in the [LID_USAGE] section of the input file.
++//  - Volumes are returned in ft3 (US units) or m3 (SI units).
++//  - Flows are returned in the project's flow units (CFS, GPM, MGD, CMS,
++//    LPS or MLD), the same units swmm_getValue uses.
++//  - An invalid subcatchment or LID unit index returns -1 (count) or 0.0.
++//=============================================================================
++
++#include "swmm5.h"                    // for DLLEXPORT
++
++static TLidUnit* getLidUnitAt(int subcatchIndex, int lidIndex)
++//
++//  Purpose: finds a subcatchment's LID unit by its position in the input file.
++//  Input:   subcatchIndex = subcatchment index
++//           lidIndex      = position of the LID unit (0-based, input order)
++//  Output:  returns a pointer to the LID unit, or NULL if not found
++//
++{
++    TLidList* lidList;
++    int       count = 0;
++    int       k;
++
++    if ( LidGroups == NULL || subcatchIndex < 0 || subcatchIndex >= GroupCount )
++        return NULL;
++    if ( LidGroups[subcatchIndex] == NULL || lidIndex < 0 ) return NULL;
++
++    //... units are stored in reverse input order, so count them first
++    for (lidList = LidGroups[subcatchIndex]->lidList; lidList;
++         lidList = lidList->nextLidUnit) count++;
++    if ( lidIndex >= count ) return NULL;
++
++    k = count - 1 - lidIndex;
++    lidList = LidGroups[subcatchIndex]->lidList;
++    while ( k-- > 0 ) lidList = lidList->nextLidUnit;
++    return lidList->lidUnit;
++}
++
++int DLLEXPORT swmm_getLidUCount(int subcatchIndex)
++//
++//  Output:  returns the number of LID units in a subcatchment,
++//           or -1 if the subcatchment index is invalid
++//
++{
++    TLidList* lidList;
++    int       count = 0;
++
++    if ( subcatchIndex < 0 || subcatchIndex >= Nobjects[SUBCATCH] ) return -1;
++    if ( LidGroups == NULL || subcatchIndex >= GroupCount ||
++         LidGroups[subcatchIndex] == NULL ) return 0;
++    for (lidList = LidGroups[subcatchIndex]->lidList; lidList;
++         lidList = lidList->nextLidUnit) count++;
++    return count;
++}
++
++void DLLEXPORT swmm_getLidUName(int subcatchIndex, int lidIndex, char* name,
++                                int size)
++//
++//  Output:  copies the name of the LID control used by a LID unit into name
++//           (an empty string if the unit is not found)
++//
++{
++    TLidUnit* lidUnit;
++
++    if ( name == NULL || size <= 0 ) return;
++    name[0] = '\0';
++    lidUnit = getLidUnitAt(subcatchIndex, lidIndex);
++    if ( lidUnit == NULL ) return;
++    if ( lidUnit->lidIndex < 0 || lidUnit->lidIndex >= LidCount ) return;
++    sstrncpy(name, LidProcs[lidUnit->lidIndex].ID, size - 1);
++}
++
++double DLLEXPORT swmm_getLidUStorageVolume(int subcatchIndex, int lidIndex)
++//
++//  Output:  returns the volume of water now held in all layers of a LID unit
++//           and its replicates (ft3 or m3), at the end of the current step
++//
++{
++    TLidUnit* lidUnit = getLidUnitAt(subcatchIndex, lidIndex);
++    TLidProc* lidProc;
++    double    depth = 0.0;         // stored water per unit area (ft)
++
++    if ( lidUnit == NULL ) return 0.0;
++    lidProc = &LidProcs[lidUnit->lidIndex];
++
++    //... vegetative swale: trapezoidal channel, as in swaleFluxRates()
++    if ( lidProc->lidType == VEG_SWALE )
++    {
++        double d        = MIN(lidUnit->surfaceDepth, lidProc->surface.thickness);
++        double slope    = lidProc->surface.sideSlope;
++        double topWidth = MAX(lidUnit->fullWidth, 0.5);
++        double botWidth = topWidth - 2.0 * slope * lidProc->surface.thickness;
++        if ( botWidth < 0.5 )
++        {
++            botWidth = 0.5;
++            slope = 0.5 * (topWidth - 0.5) / lidProc->surface.thickness;
++        }
++        return (lidUnit->area / topWidth) * d * (botWidth + slope * d) *
++               lidProc->surface.voidFrac * lidUnit->number * UCF(VOLUME);
++    }
++
++    //... ponded surface water (roof disconnection has no vegetation volume)
++    if ( lidProc->lidType == ROOF_DISCON ) depth += lidUnit->surfaceDepth;
++    else depth += lidUnit->surfaceDepth * lidProc->surface.voidFrac;
++
++    //... water in the pervious part of the pavement layer
++    depth += lidUnit->paveDepth * lidProc->pavement.voidFrac *
++             (1.0 - lidProc->pavement.impervFrac);
++
++    //... soil water (soilMoisture is already a volume fraction)
++    depth += lidUnit->soilMoisture * lidProc->soil.thickness;
++
++    //... water in the storage layer
++    depth += lidUnit->storageDepth * lidProc->storage.voidFrac;
++
++    return depth * lidUnit->area * lidUnit->number * UCF(VOLUME);
++}
++
++double DLLEXPORT swmm_getLidUSurfaceInflow(int subcatchIndex, int lidIndex)
++//
++//  Output:  returns the current flow onto the surface of a LID unit and its
++//           replicates: rainfall plus runoff routed to it (flow units)
++//
++{
++    TLidUnit* lidUnit = getLidUnitAt(subcatchIndex, lidIndex);
++    if ( lidUnit == NULL ) return 0.0;
++    return lidUnit->surfaceInflow * UCF(FLOW);
++}
++
++double DLLEXPORT swmm_getLidUSurfaceOutflow(int subcatchIndex, int lidIndex)
++//
++//  Output:  returns the current surface runoff leaving a LID unit and its
++//           replicates (flow units)
++//
++{
++    TLidUnit* lidUnit = getLidUnitAt(subcatchIndex, lidIndex);
++    if ( lidUnit == NULL ) return 0.0;
++    return lidUnit->surfaceOutflow * UCF(FLOW);
++}
++
++double DLLEXPORT swmm_getLidUDrainFlow(int subcatchIndex, int lidIndex)
++//
++//  Output:  returns the current underdrain flow from a LID unit and its
++//           replicates (flow units)
++//
++{
++    TLidUnit* lidUnit = getLidUnitAt(subcatchIndex, lidIndex);
++    if ( lidUnit == NULL ) return 0.0;
++    return lidUnit->newDrainFlow * UCF(FLOW);
++}
+diff --git a/src/solver/lid.h b/src/solver/lid.h
+index b250fcf..693d9b3 100644
+--- a/src/solver/lid.h
++++ b/src/solver/lid.h
+@@ -193,6 +193,8 @@ typedef struct
+     double   dryTime;        // time since last rainfall (sec)
+     double   oldDrainFlow;   // previous drain flow (cfs)
+     double   newDrainFlow;   // current drain flow (cfs)
++    double   surfaceInflow;  // GS-SWMM: inflow onto unit's surface (cfs)
++    double   surfaceOutflow; // GS-SWMM: surface runoff leaving unit (cfs)
+     double   volTreated;     // total volume treated (ft)
+     double   nextRegenDay;   // next day when unit regenerated
+     TWaterBalance  waterBalance;     // water balance quantites
