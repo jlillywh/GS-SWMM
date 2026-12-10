@@ -257,7 +257,7 @@ In GoldSim, add an External element with these settings:
 - **Function Name**: `SwmmGoldSimBridge` (case-sensitive!)
 - **Unload DLL after each use**: ☐ Unchecked
 - **Run Cleanup after each realization**: ☑ Checked
-- **Run in separate process space**: ☑ Checked
+- **Run in separate process space**: ☑ Checked (required: `GSswmm.dll` is 64-bit and GoldSim is a 32-bit program, so GoldSim loads it in its 64-bit helper, `DLLServer64.exe`; unchecked, the DLL fails to load)
 
 Click "Get Argument Info" to verify the input/output counts match your JSON configuration.
 
